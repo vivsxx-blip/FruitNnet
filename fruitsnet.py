@@ -36,11 +36,34 @@
 #   [FIX-11] Both heads now read all three pyramid levels through task-specific attention
 #            pooling (still decoupled parameters), instead of p5-only / p3-only.
 #   [FIX-12] Horizontal-flip TTA at inference, and cheap robustness guards throughout.
+# -------------------------------------------------------------------------------------
+#  CHANGE LOG vs v2.0 (code-quality / portability / robustness pass)
+#   [FIX-13] CONFIG hardcoded /kaggle/... paths unconditionally, so the script could only
+#            run inside a Kaggle notebook, and `kaggle_dataset` referenced a completely
+#            different dataset than `data_root`, so a cold-start auto-download would fetch
+#            the wrong data. Paths now auto-detect the environment (Kaggle vs. local), and
+#            the dataset slug matches data_root. Also dropped an unused, hardcoded
+#            /kaggle/working/data return value from download_and_organize_data().
+#   [FIX-14] get_norm() called nn.GroupNorm(min(8, ch), ch), which crashes for any channel
+#            count not divisible by 8 (e.g. a non-default fpn_out_channels). Now picks the
+#            largest valid group count.
+#   [FIX-15] profile_model()'s `input_size` default argument captured CONFIG['img_size'] at
+#            import time, so it silently ignored later config changes for any caller not
+#            passing input_size explicitly. Resolved lazily instead.
+#   [FIX-16] The offline balancer's cache check only asked "does the target dir have
+#            anything in it", so a stale balanced dataset from a previous
+#            target_images_per_class / source_dir was silently reused after the config
+#            changed. A fingerprint of the actual inputs is now cached and checked.
+#   [FIX-17] NestedMultiTaskDataset silently dropped any fruit/disease folder not in the
+#            train-derived class lists, which is indistinguishable from unexplained low
+#            support/underfitting in the eval report. Now logs what it drops and why.
+#   Also removed dead imports (multiprocessing, json, sklearn precision_score/recall_score)
+#   left over from earlier iterations.
 # =====================================================================================
 
 import sys
 import subprocess
-import os, math, shutil, multiprocessing, random, json, time, copy
+import os, math, shutil, random, time, copy, hashlib
 from pathlib import Path
 
 import numpy as np
@@ -59,7 +82,7 @@ from torchvision import transforms
 import torchvision.models as tv_models
 from tqdm.auto import tqdm
 
-from sklearn.metrics import (confusion_matrix, classification_report, f1_score, roc_curve, auc, precision_score, recall_score)
+from sklearn.metrics import (confusion_matrix, classification_report, f1_score, roc_curve, auc)
 from sklearn.preprocessing import label_binarize
 from sklearn.manifold import TSNE
 
@@ -68,16 +91,46 @@ from sklearn.manifold import TSNE
 
 # ==================== CONFIG & DEVICE SETUP ====================
 
-class Config:
-    """Dict-compatible configuration object (supports CONFIG['key'] access)."""
-    def __init__(self):
-        self._d = dict(
-            seed=42,
-            kaggle_dataset="alihasnainch/fruits-dataset-for-classification",
+def _default_roots():
+    """[FIX-13] The v2 config hardcoded /kaggle/... paths unconditionally, so the script
+    could not run anywhere but a Kaggle notebook (import-time crash on any other machine
+    once download_and_organize_data() tried to mkdir under a read-only/absent /kaggle).
+    Auto-detect the environment instead: use the Kaggle layout when it's actually present,
+    otherwise fall back to project-local directories so the same script runs unmodified
+    on a laptop, CI runner, or any other host.
+    """
+    if Path("/kaggle/input").exists() or Path("/kaggle/working").exists():
+        return dict(
             data_root="/kaggle/input/datasets/saravanansri/apple-guava-mangoe-pomegranate-orange-dataset/Dataset",
             balanced_train_dir="/kaggle/working/balanced_train",
             checkpoint_dir="/kaggle/working/models",
             visualization_dir="/kaggle/working/visualizations",
+        )
+    base = Path(__file__).resolve().parent
+    return dict(
+        data_root=str(base / "data" / "Dataset"),
+        balanced_train_dir=str(base / "outputs" / "balanced_train"),
+        checkpoint_dir=str(base / "outputs" / "models"),
+        visualization_dir=str(base / "outputs" / "visualizations"),
+    )
+
+
+class Config:
+    """Dict-compatible configuration object (supports CONFIG['key'] access)."""
+    def __init__(self):
+        _roots = _default_roots()
+        self._d = dict(
+            seed=42,
+            # [FIX-13] Was "alihasnainch/fruits-dataset-for-classification", a dataset slug
+            # completely unrelated to `data_root` below. auto_discover_classes()/
+            # download_and_organize_data() derive the expected folder name from this slug,
+            # so the mismatch meant a fresh Kaggle run without a pre-mounted dataset would
+            # silently download the WRONG dataset and then fail to find train/valid/test.
+            kaggle_dataset="saravanansri/apple-guava-mangoe-pomegranate-orange-dataset",
+            data_root=_roots["data_root"],
+            balanced_train_dir=_roots["balanced_train_dir"],
+            checkpoint_dir=_roots["checkpoint_dir"],
+            visualization_dir=_roots["visualization_dir"],
             img_size=256,
             batch_size=32,
             num_workers=min(4, os.cpu_count() or 2),
@@ -174,13 +227,17 @@ def set_seed(seed):
 # ==================== AUTOMATED DATA PREPARATION & DISCOVERY ====================
 
 def download_and_organize_data(root_dir):
+    """Locate a train/valid/test split, downloading it via the Kaggle API if necessary.
+
+    [FIX-13] Previously returned a second, always-/kaggle/working/data path that no caller
+    used and that hardcoded a Kaggle-only location; dropped as dead, non-portable code.
+    """
     root_path = Path(root_dir)
-    new_train_path = Path("/kaggle/working/data")
 
     for d in [root_path, root_path / "Dataset"]:
         if (d / "train").exists() and (d / "valid").exists() and (d / "test").exists():
             print(f"✅ Verified predefined nested train/valid/test split structure at {d}")
-            return d, new_train_path
+            return d
 
     dataset_slug = CONFIG['kaggle_dataset']
     dataset_name = dataset_slug.split('/')[-1]
@@ -193,7 +250,7 @@ def download_and_organize_data(root_dir):
                 for d in [folder, folder / "Dataset"]:
                     if (d / "train").exists() and (d / "valid").exists() and (d / "test").exists():
                         print(f"✅ Fast-linked read-only nested dataset mount at {d}")
-                        return d, new_train_path
+                        return d
 
     print(f"📥 Initiating API dataset download targeting {root_path}...")
     root_path.mkdir(parents=True, exist_ok=True)
@@ -210,9 +267,9 @@ def download_and_organize_data(root_dir):
 
     for d in [root_path, root_path / dataset_name, root_path / "Dataset"]:
         if (d / "train").exists() and (d / "valid").exists() and (d / "test").exists():
-            return d, new_train_path
+            return d
 
-    return root_path, new_train_path
+    return root_path
 
 
 def auto_discover_classes(dataset_root):
@@ -265,11 +322,26 @@ class PyTorchOfflineBalancer:
         ])
 
     def balance_training_data(self, source_dir, target_dir):
+        """[FIX-16] The cache check only asked "does target_dir have anything in it", so a
+        balanced set generated under an earlier target_images_per_class (or from an earlier
+        source_dir) was silently reused after that config changed -- training would then run
+        against a dataset that no longer matches CONFIG, which is exactly the kind of hidden
+        mismatch that makes train/valid curves impossible to trust. A fingerprint of the
+        inputs that actually determine the output is now cached alongside the data and
+        checked before reusing it; on a mismatch the stale directory is rebuilt.
+        """
         source_dir, target_dir = Path(source_dir), Path(target_dir)
+        fingerprint = hashlib.sha256(
+            f"{source_dir.resolve()}|{self.target_images}".encode()
+        ).hexdigest()
+        manifest = target_dir / ".balance_manifest"
 
         if target_dir.exists() and any(target_dir.iterdir()):
-            print(f"Augmented dataset directory already exists at {target_dir}. Bypassing generation.")
-            return target_dir
+            if manifest.exists() and manifest.read_text().strip() == fingerprint:
+                print(f"Augmented dataset directory already exists and matches current config at {target_dir}. Bypassing generation.")
+                return target_dir
+            print(f"⚠️  Balanced dataset at {target_dir} is stale (source or target_images_per_class changed). Regenerating.")
+            shutil.rmtree(target_dir)
 
         target_dir.mkdir(parents=True, exist_ok=True)
         total_generated = 0
@@ -311,6 +383,7 @@ class PyTorchOfflineBalancer:
                     except Exception as e:
                         print(f"\nError augmenting {src_img_path}: {e}")
 
+        manifest.write_text(fingerprint)
         print(f"\n✅ Offline PyTorch Augmentation complete! Saved balanced images to: {target_dir}")
         print(f"   - Total newly generated variants: {total_generated}")
         return target_dir
@@ -452,14 +525,21 @@ class NestedMultiTaskDataset(Dataset):
             raise RuntimeError(f"Split directory {self.split_dir} does not exist.")
 
         valid_exts = {'.jpg', '.jpeg', '.png', '.bmp', '.webp'}
+        unknown_fruit, unknown_disease = set(), set()
         for fruit_dir in self.split_dir.iterdir():
-            if not fruit_dir.is_dir() or fruit_dir.name not in CONFIG['class_names_fruit']:
+            if not fruit_dir.is_dir():
+                continue
+            if fruit_dir.name not in CONFIG['class_names_fruit']:
+                unknown_fruit.add(fruit_dir.name)
                 continue
 
             fruit_label = CONFIG['class_names_fruit'].index(fruit_dir.name)
 
             for disease_dir in fruit_dir.iterdir():
-                if not disease_dir.is_dir() or disease_dir.name not in CONFIG['class_names_disease']:
+                if not disease_dir.is_dir():
+                    continue
+                if disease_dir.name not in CONFIG['class_names_disease']:
+                    unknown_disease.add(disease_dir.name)
                     continue
 
                 disease_label = CONFIG['class_names_disease'].index(disease_dir.name)
@@ -467,6 +547,15 @@ class NestedMultiTaskDataset(Dataset):
                 for img_path in disease_dir.iterdir():
                     if img_path.is_file() and img_path.suffix.lower() in valid_exts:
                         self.samples.append((str(img_path), fruit_label, disease_label))
+
+        # [FIX-17] These directories used to be dropped with no trace: any class present in
+        # this split but absent from the (train-derived) discovered class lists silently
+        # vanished, which looks exactly like unexplained underfitting/low support in the
+        # eval report. Surface it instead of hiding it.
+        if unknown_fruit:
+            print(f"⚠️  {self.split_dir}: ignoring fruit folders not seen in train: {sorted(unknown_fruit)}")
+        if unknown_disease:
+            print(f"⚠️  {self.split_dir}: ignoring disease folders not seen in train: {sorted(unknown_disease)}")
 
         self.samples.sort(key=lambda x: Path(x[0]).name)
 
@@ -488,7 +577,15 @@ class NestedMultiTaskDataset(Dataset):
 # ==========================================
 
 def get_norm(ch):
-    return nn.GroupNorm(min(8, ch), ch)
+    """[FIX-14] nn.GroupNorm(min(8, ch), ch) crashes whenever `ch` isn't a multiple of 8
+    (e.g. fpn_out_channels=100), since GroupNorm requires num_channels % num_groups == 0.
+    Walk down from 8 to the largest group count that actually divides `ch` (min 1) so any
+    channel width -- including ones set via CONFIG -- is valid.
+    """
+    groups = min(8, ch)
+    while groups > 1 and ch % groups != 0:
+        groups -= 1
+    return nn.GroupNorm(groups, ch)
 
 
 class ConvBnSiLU(nn.Module):
@@ -1524,7 +1621,15 @@ class Inferencer:
 
 # ==================== UTILS: PROFILING ====================
 
-def profile_model(model, input_size=(1, 3, CONFIG['img_size'], CONFIG['img_size'])):
+def profile_model(model, input_size=None):
+    """[FIX-15] `input_size=(1, 3, CONFIG['img_size'], CONFIG['img_size'])` as a default
+    argument is evaluated once at import time, so it silently freezes in the img_size that
+    was configured then. Any later change to CONFIG['img_size'] (e.g. a script that tunes
+    it before calling main()) would be ignored by callers relying on the default. Resolve
+    it lazily instead.
+    """
+    if input_size is None:
+        input_size = (1, 3, CONFIG['img_size'], CONFIG['img_size'])
     print("\n" + "="*50)
     print("🚀 Profiling Model Architecture...")
     try:
@@ -1580,7 +1685,7 @@ def main():
     print(f"🖥️  Selected Execution Device: {DEVICE}")
 
     # 1. Data acquisition & discovery
-    dataset_root, _ = download_and_organize_data(CONFIG['data_root'])
+    dataset_root = download_and_organize_data(CONFIG['data_root'])
     auto_discover_classes(dataset_root)
 
     # 2. Offline balancing of the training split
