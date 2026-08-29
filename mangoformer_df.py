@@ -285,21 +285,24 @@ class ClassBalancedFocalPolyLoss(nn.Module):
         return soft
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        with torch.amp.autocast(device_type=logits.device.type, enabled=False):
-            logits_f32 = logits.float()
-            soft = self._to_soft(target).to(logits_f32.device)
-            logp = F.log_softmax(logits_f32, dim=-1)
-            p = logp.exp()
-            w = self.weight.to(logits_f32.device).unsqueeze(0)
+        # NOTE ON AMP: log_softmax, exp, pow (**) and sum are all on PyTorch's
+        # CUDA-autocast "always run in float32" op list, so they are already
+        # numerically safe here without a manual autocast(enabled=False)
+        # escape -- which would otherwise force this *entire* block, matmuls
+        # included, out of fp16 for no numerical benefit, defeating AMP.
+        soft = self._to_soft(target)  # already float32, see _to_soft
+        logp = F.log_softmax(logits, dim=-1)
+        p = logp.exp()
+        w = self.weight.to(device=logp.device, dtype=logp.dtype).unsqueeze(0)
 
-            # A fractional power of a negative number yields NaN; mathematical
-            # clamping ensuring base >= 0.0 prevents this cleanly.
-            focal = torch.clamp(1.0 - p, min=0.0) ** self.gamma
-            ce = -(soft * w * focal * logp).sum(dim=-1)
+        # A fractional power of a negative number yields NaN; clamping the
+        # base to >= 0 prevents this regardless of precision.
+        focal = torch.clamp(1.0 - p, min=0.0) ** self.gamma
+        ce = -(soft.to(logp.dtype) * w * focal * logp).sum(dim=-1)
 
-            pt = (soft * p).sum(dim=-1).clamp(1e-6, 1.0)
-            poly = self.poly_eps * (1.0 - pt)
-            return (ce + poly).mean()
+        pt = (soft.to(logp.dtype) * p).sum(dim=-1).clamp(1e-6, 1.0)
+        poly = self.poly_eps * (1.0 - pt)
+        return (ce + poly).mean()
 
 
 class SupConLoss(nn.Module):
@@ -308,25 +311,30 @@ class SupConLoss(nn.Module):
         self.t = temperature
 
     def forward(self, feats: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        with torch.amp.autocast(device_type=feats.device.type, enabled=False):
-            if labels.dim() == 2:
-                labels = labels.argmax(dim=-1)
-            feats_f32 = F.normalize(feats.float(), dim=-1)
-            sim = feats_f32 @ feats_f32.t() / self.t
-            n = feats_f32.size(0)
-            eye = torch.eye(n, dtype=torch.bool, device=feats_f32.device)
-            sim = sim.masked_fill(eye, -1e4)
-            pos = (labels.unsqueeze(0) == labels.unsqueeze(1)) & (~eye)
-            if not pos.any():
-                return feats_f32.sum() * 0.0
-            logprob = sim - torch.logsumexp(sim, dim=-1, keepdim=True)
+        if labels.dim() == 2:
+            labels = labels.argmax(dim=-1)
+        feats_n = F.normalize(feats, dim=-1)  # normalize is autocast fp32-safe
+        sim = feats_n @ feats_n.t() / self.t   # matmul: left on fp16 for speed
+        n = feats_n.size(0)
+        eye = torch.eye(n, dtype=torch.bool, device=feats_n.device)
+        sim = sim.masked_fill(eye, -1e4)
+        pos = (labels.unsqueeze(0) == labels.unsqueeze(1)) & (~eye)
+        if not pos.any():
+            return feats_n.sum() * 0.0
 
-            valid = pos.sum(1) > 0
-            if not valid.any():
-                return feats_f32.sum() * 0.0
+        # Manual, autocast-safe log-sum-exp: torch.logsumexp itself is not on
+        # autocast's fp32 allowlist, but exp/sum/log individually are, so
+        # this hand-rolled version is guaranteed fp32-accurate under AMP
+        # without disabling autocast for the surrounding matmul above.
+        m = sim.max(dim=-1, keepdim=True).values
+        logprob = sim - m - (sim - m).exp().sum(dim=-1, keepdim=True).log()
 
-            per = (logprob * pos).sum(1) / pos.sum(1).clamp(min=1)
-            return -per[valid].mean()
+        valid = pos.sum(1) > 0
+        if not valid.any():
+            return feats_n.sum() * 0.0
+
+        per = (logprob * pos).sum(1) / pos.sum(1).clamp(min=1)
+        return -per[valid].mean()
 
 
 class CompositeLoss(nn.Module):
@@ -722,68 +730,96 @@ class LocalMorphologicalAttention(nn.Module):
         return x + out  # Residual connection
 
 
-class GlobalEntropyGuidedAttention(nn.Module):
+class AnomalyDeviationAttention(nn.Module):
     """
-    Branch 2: genuine multi-head scaled dot-product self-attention across the
-    full spatial token grid -- every token attends to every other token with
-    its own learned weights. This replaces a pooled-context design that
-    collapsed all spatial positions into one shared vector broadcast back to
-    every location (no real token-to-token reasoning, and a much weaker
-    representation of the fruit surface).
+    Branch 2: Robust-Prototype Deviation Gating (RPDG).
 
-    Each token's own attention-entropy (how diffuse vs. peaked its attention
-    distribution is) then gates how much it trusts the attended global
-    context versus its own local identity: a confident (low-entropy) token
-    leans on global context, an ambiguous (high-entropy) one falls back to
-    its own features. This entropy-adaptive self-attention gate is the
-    model's primary novel contribution.
+    Standard self-attention (with or without an entropy gate bolted on)
+    asks "which other tokens does this token resemble". That is the wrong
+    question for lesion classification: disease is a *minority* deviation
+    against a *majority* healthy-tissue appearance, so this module instead
+    asks "how far does this token sit from what 'healthy' looks like on
+    this fruit". Concretely:
+
+      1. Estimate a robust "healthy-tissue" prototype per image via a few
+         steps of Weiszfeld's geometric-median iteration -- a classical
+         robust-statistics estimator that is provably resistant to a
+         minority of outlier (lesion) tokens skewing it, unlike a plain
+         mean or a softmax-weighted pool (both of which a large, high-
+         contrast lesion can dominate).
+      2. Score every token by its Euclidean deviation from that prototype:
+         a direct, interpretable "how diseased does this patch look"
+         signal, turned into a per-token gate.
+      3. Use that gate to pull each token toward a deviation-weighted
+         "lesion context" direction -- anomalous tokens get reinforced
+         toward the image's shared lesion signature, near-baseline tokens
+         are left alone.
+
+    No token ever computes a pairwise N x N similarity with any other
+    token: this is O(N) per iteration, not O(N^2), needs no softmax over
+    N, and every primitive it touches (norm, clamp, reciprocal, sigmoid,
+    weighted sum) is bounded by construction -- so it runs safely under
+    AMP with no manual fp32 opt-out anywhere in this module.
+
+    Channels are split into `heads` independent groups, each estimating
+    its own robust prototype: multi-head diversity, but each group learns
+    a different notion of "what typical looks like" rather than a
+    different similarity subspace.
     """
-    def __init__(self, dim: int, heads: int = 4, drop: float = 0.0):
+    def __init__(self, dim: int, heads: int = 4, drop: float = 0.0, iters: int = 3):
         super().__init__()
         assert dim % heads == 0, "dim must be divisible by heads"
         self.heads = heads
         self.head_dim = dim // heads
-        self.scale = self.head_dim ** -0.5
-        self.qkv = nn.Linear(dim, dim * 3)
-        self.info_gate = nn.Linear(dim, 1)
-        self.proj = nn.Linear(dim, dim)
+        self.iters = iters
+        self.score = nn.Linear(self.head_dim, 1)
+        self.dist_scale = nn.Parameter(torch.ones(heads))
+        self.context_proj = nn.Linear(dim, dim)
         self.drop = nn.Dropout(drop)
         self.attn_map: Optional[torch.Tensor] = None
         self.store_attn = False
 
+    def _robust_prototype(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B, heads, N, head_dim) -> prototype r: (B, heads, 1, head_dim)
+        r = x.mean(dim=2, keepdim=True)
+        for _ in range(self.iters):
+            d = torch.linalg.vector_norm(x - r, dim=-1, keepdim=True)  # (B,heads,N,1)
+            # Weiszfeld reciprocal-distance weight; the 0.05 floor caps the
+            # max weight at 20 so a near-exact match to the current estimate
+            # can never dominate the re-weighted sum (bounded, AMP-safe).
+            w = 1.0 / torch.clamp(d, min=0.05)
+            w = w / w.sum(dim=2, keepdim=True).clamp(min=1e-6)
+            r = (w * x).sum(dim=2, keepdim=True)
+        return r
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv[0], qkv[1], qkv[2]  # each (B, heads, N, head_dim)
+        xh = x.view(B, N, self.heads, self.head_dim).transpose(1, 2)  # (B,heads,N,hd)
 
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            q_f, k_f = q.float(), k.float()
-            attn_logits = (q_f @ k_f.transpose(-2, -1)) * self.scale  # (B, heads, N, N)
-            attn = F.softmax(attn_logits, dim=-1)
+        r = self._robust_prototype(xh)  # (B, heads, 1, hd) robust "healthy" baseline
+        deviation = torch.linalg.vector_norm(xh - r, dim=-1)  # (B, heads, N), >= 0
 
-            # per-token, per-head entropy of its own attention distribution
-            # (+1e-8 safely averts log(0); attn is a proper softmax output so
-            # this cannot explode or produce -inf/nan regardless of input scale)
-            entropy = -(attn * (attn + 1e-8).log()).sum(dim=-1)  # (B, heads, N)
-            max_entropy = math.log(N) if N > 1 else 1.0
-            norm_entropy = (entropy / max_entropy).mean(dim=1).unsqueeze(-1)  # (B, N, 1)
+        gate_logit = self.score(xh - r).squeeze(-1) + self.dist_scale.view(1, -1, 1) * deviation
+        gate = torch.sigmoid(gate_logit)  # (B, heads, N) in (0, 1); sigmoid is bounded, fp16-safe
 
         if self.store_attn:
-            self.attn_map = attn.mean(dim=1).detach()  # (B, N, N) true pairwise map
+            self.attn_map = gate.mean(dim=1).detach()  # (B, N) interpretable anomaly map
 
-        attn_dropped = self.drop(attn.to(x.dtype))
-        ctx = (attn_dropped @ v).transpose(1, 2).reshape(B, N, C)  # (B, N, C)
+        gate_u = gate.unsqueeze(-1)  # (B, heads, N, 1)
+        lesion_ctx = (gate_u * xh).sum(dim=2) / gate_u.sum(dim=2).clamp(min=1e-4)  # (B,heads,hd)
+        lesion_ctx = lesion_ctx.unsqueeze(2) - r  # lesion signature relative to the baseline
 
-        gate = torch.sigmoid(self.info_gate(x).float() + norm_entropy).to(x.dtype)  # (B, N, 1)
-        out = gate * ctx + (1.0 - gate) * x
-        return self.drop(self.proj(out))
+        refined = xh + gate_u * lesion_ctx  # anomalous tokens pulled toward the shared signature
+        refined = refined.transpose(1, 2).reshape(B, N, C)
+        return self.drop(self.context_proj(refined))
 
 
 class DualBranchFiLMStage(nn.Module):
     """
     Synergistic stage housing:
     (1) Local morphological branch with residual connection
-    (2) Global entropy-gated self-attention branch
+    (2) Global Robust-Prototype Deviation Gating branch (see
+        AnomalyDeviationAttention) -- not attention, no pairwise NxN map
     (3) Cross-Branch FiLM conditioning (Global modulates Local features)
     """
     def __init__(self, dim: int, heads: int = 4, mlp_ratio: float = 2.0,
@@ -794,7 +830,7 @@ class DualBranchFiLMStage(nn.Module):
 
         # Global Branch
         self.global_norm1 = nn.LayerNorm(dim)
-        self.global_attn = GlobalEntropyGuidedAttention(dim, heads=heads, drop=drop)
+        self.deviation_branch = AnomalyDeviationAttention(dim, heads=heads, drop=drop)
         self.global_norm2 = nn.LayerNorm(dim)
         hidden = int(dim * mlp_ratio)
         self.global_mlp = nn.Sequential(
@@ -827,7 +863,7 @@ class DualBranchFiLMStage(nn.Module):
 
         # Global Feature Extraction
         tok = x.flatten(2).transpose(1, 2)  # (B, HW, C)
-        tok = tok + self.dp(self.global_attn(self.global_norm1(tok)))
+        tok = tok + self.dp(self.deviation_branch(self.global_norm1(tok)))
         tok = tok + self.dp(self.global_mlp(self.global_norm2(tok)))
         x_global = tok.transpose(1, 2).reshape(b, c, h, w)  # (B, C, H, W)
 
@@ -851,7 +887,7 @@ class DualBranchFiLMStage(nn.Module):
 
 
 # =============================================================================
-# NOVEL CONCEPT 2: FiLM-Modulated Spatial-LSTM Expert Router (FM-SLER)
+# NOVEL CONCEPT 2: FiLM-Modulated Spatial-Gated Expert Router (FM-SGER)
 # =============================================================================
 class SoftDecisionForest(nn.Module):
     def __init__(self, in_dim: int, num_classes: int, n_trees: int = 12, depth: int = 4,
@@ -889,52 +925,87 @@ class SoftDecisionForest(nn.Module):
         self.register_buffer("leaf_go_right", go_right)
 
     def forward(self, feat: torch.Tensor) -> torch.Tensor:
+        # NOTE ON AMP: this used to compute pr = sigmoid(logits), clamp it
+        # away from {0, 1} with a +-1e-6 epsilon, then take log(pr) /
+        # log(1-pr). That clamp is fragile under reduced precision: bf16's
+        # spacing near 1.0 is ~0.0078 and fp16's is ~0.001, both far coarser
+        # than 1e-6, so a saturated sigmoid output silently rounds straight
+        # back to exactly 0.0 or 1.0 *before* the epsilon is even applied --
+        # log() then sees an exact zero and its backward pass (d/dx log(x)
+        # = 1/x) produces inf/nan. Computing log(step) directly from the raw
+        # logits via the standard stable identity log(sigmoid(z)) =
+        # -softplus(-z) sidesteps the problem entirely: no probability is
+        # ever materialized near the {0,1} boundary in the first place, and
+        # softplus is on autocast's "always fp32" op list, so it is accurate
+        # under AMP with no manual escape needed. The Conv1d decision
+        # network itself is left free to run at fp16 for speed.
         b = feat.size(0)
-        with torch.amp.autocast(device_type=feat.device.type, enabled=False):
-            f = self.feature_drop(feat.float())
-            f = f.unsqueeze(1).repeat(1, self.n_trees, 1).reshape(b, -1, 1)
+        f = self.feature_drop(feat)
+        f = f.unsqueeze(1).repeat(1, self.n_trees, 1).reshape(b, -1, 1)
 
-            bias = self.decision.bias.float() if self.decision.bias is not None else None
-            logits = F.conv1d(f, self.decision.weight.float(), bias, groups=self.n_trees)
+        z = self.decision(f).reshape(b, self.n_trees, self.n_inner)
 
-            eps = 1e-6
-            d = torch.sigmoid(logits).reshape(b, self.n_trees, self.n_inner)
-            d = d * (1.0 - 2 * eps) + eps
-
-            node_idx = self.leaf_node_idx.view(1, 1, self.n_leaf, self.depth).expand(
-                b, self.n_trees, self.n_leaf, self.depth)
-            pr = torch.gather(d.unsqueeze(2).expand(b, self.n_trees, self.n_leaf, self.n_inner),
+        node_idx = self.leaf_node_idx.view(1, 1, self.n_leaf, self.depth).expand(
+            b, self.n_trees, self.n_leaf, self.depth)
+        z_leaf = torch.gather(z.unsqueeze(2).expand(b, self.n_trees, self.n_leaf, self.n_inner),
                               3, node_idx)
-            right = self.leaf_go_right.view(1, 1, self.n_leaf, self.depth)
+        right = self.leaf_go_right.view(1, 1, self.n_leaf, self.depth)
 
-            step = right * pr + (1.0 - right) * (1.0 - pr)
-            mu = step.log().sum(-1).exp()
+        log_step = right * (-F.softplus(-z_leaf)) + (1.0 - right) * (-F.softplus(z_leaf))
+        mu = log_step.sum(-1).exp()
 
-            leaf_p = F.softmax(self.leaf_logits.float(), dim=-1).unsqueeze(0)
-            tree_out = (mu.unsqueeze(-1) * leaf_p).sum(2)
-            w = F.softmax(self.tree_weight.float(), dim=0).view(1, -1, 1)
-            prob = (tree_out * w).sum(1)
+        leaf_p = F.softmax(self.leaf_logits, dim=-1).unsqueeze(0)
+        tree_out = (mu.unsqueeze(-1) * leaf_p).sum(2)
+        w = F.softmax(self.tree_weight, dim=0).view(1, -1, 1)
+        prob = (tree_out * w).sum(1)
 
-            return (prob + 1e-8).log().to(feat.dtype)
+        return (prob + 1e-8).log()
 
 
-class SpatialLSTMExpertRouter(nn.Module):
+class SpatialGatedMixer(nn.Module):
     """
-    Passes unpooled structural feature maps intact sequentially to a Bidirectional LSTM
-    to preserve spatial relationship topography, attention-pools the sequence, and
-    routes to dual distinct experts (Linear vs Decision Forest) conditioned via FiLM.
+    Parallel, fully-convolutional replacement for a sequential BiLSTM
+    spatial encoder. A raster-flattened LSTM only ever treats left/right
+    neighbors in the flattened sequence as "close" -- row wrap-around
+    breaks true 2D adjacency across the top/bottom of the feature map --
+    and cuDNN's LSTM kernels are cast to fp16 under AMP by design, with no
+    numerical safety net comparable to autocast's fp32 allowlist for
+    log/softmax/etc. A depthwise conv instead operates directly on the
+    real (H, W) grid, so it respects genuine spatial adjacency in every
+    direction, carries no scan-order-dependent hidden state that can
+    drift, and its only ops (conv, batchnorm, sigmoid) are exactly the
+    ones AMP fp16 already accelerates safely.
+    """
+    def __init__(self, in_dim: int, hidden_dim: int, drop: float = 0.0) -> None:
+        super().__init__()
+        self.in_proj = nn.Conv2d(in_dim, hidden_dim, 1, bias=False)
+        self.dw = nn.Conv2d(hidden_dim, hidden_dim, kernel_size=5, padding=2,
+                            groups=hidden_dim, bias=False)
+        self.norm = nn.BatchNorm2d(hidden_dim)
+        self.act = nn.Hardswish(True)
+        self.gate_proj = nn.Conv2d(hidden_dim, hidden_dim, 1)
+        self.drop = nn.Dropout2d(drop)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.in_proj(x)
+        ctx = self.act(self.norm(self.dw(x)))
+        gate = torch.sigmoid(self.gate_proj(ctx))  # bounded, fp16-safe
+        return self.drop(gate * ctx + (1.0 - gate) * x)
+
+
+class SpatialGatedExpertRouter(nn.Module):
+    """
+    Preserves unpooled structural feature maps' spatial topology through a
+    SpatialGatedMixer (see its docstring for why this replaces a
+    sequential BiLSTM), attention-pools the resulting grid, and routes to
+    dual distinct experts (Linear vs Decision Forest) conditioned via
+    tanh-bounded FiLM.
     """
     def __init__(self, in_dim: int, hidden_dim: int, num_classes: int, cfg: Config):
         super().__init__()
         self.cfg = cfg
-        self.lstm = nn.LSTM(input_size=in_dim, hidden_size=hidden_dim // 2,
-                            num_layers=1, batch_first=True, bidirectional=True)
-
-        self.attn_pool = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.Tanh(),
-            nn.Linear(hidden_dim // 2, 1)
-        )
+        self.mixer = SpatialGatedMixer(in_dim, hidden_dim, drop=cfg.dropout * 0.3)
+        self.pool_score = nn.Conv2d(hidden_dim, 1, 1)
 
         # FiLM generators for Expert A & Expert B
         self.film_linear = nn.Linear(hidden_dim, hidden_dim * 2)
@@ -956,20 +1027,14 @@ class SpatialLSTMExpertRouter(nn.Module):
     def forward(self, x: torch.Tensor):
         b, c, h, w = x.shape
 
-        # Intact spatial grid sequence rasterization (preserves local lesions)
-        seq = x.view(b, c, h * w).transpose(1, 2)  # (B, H*W, C)
+        # Spatial topology preserved throughout: no flatten-to-sequence
+        # step, so there is no scan order to be sensitive to at all.
+        ctx = self.mixer(x)  # (B, hidden_dim, H, W)
 
-        # cuDNN LSTM runs in fp16 under AMP by default and its internal gate
-        # activations can overflow well before the surrounding conv/attention
-        # stack does; forcing fp32 here removes that failure mode entirely
-        # without disabling AMP anywhere else in the network.
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            lstm_out, _ = self.lstm(seq.float())  # (B, H*W, hidden_dim)
-        lstm_out = lstm_out.to(x.dtype)
-
-        # Content-aware Attention Pooling over topological sequence
-        attn_weights = F.softmax(self.attn_pool(lstm_out), dim=1)  # (B, H*W, 1)
-        feat = (lstm_out * attn_weights).sum(dim=1)  # (B, hidden_dim)
+        # Content-aware attention pooling directly over the spatial grid
+        scores = self.pool_score(ctx).flatten(2)     # (B, 1, H*W)
+        weights = F.softmax(scores, dim=-1)            # autocast fp32-safe
+        feat = (ctx.flatten(2) * weights).sum(dim=-1)  # (B, hidden_dim)
 
         fd = self.dropout(feat)
 
@@ -984,18 +1049,20 @@ class SpatialLSTMExpertRouter(nn.Module):
             gamma_f, beta_f = self.film_forest(fd).chunk(2, dim=-1)
             feat_forest = (1.0 + torch.tanh(gamma_f)) * fd + torch.tanh(beta_f)
 
-            with torch.amp.autocast(device_type=x.device.type, enabled=False):
-                gate_weights = F.softmax(self.gate(fd.float()), dim=-1)
-
-                lin_p = F.softmax(lin_logits.float(), dim=-1)
-                for_p = self.expert_forest(feat_forest).float().exp()
-
-                # Modulated Mixture of Experts Probability Fusion (+1e-8 ensures log safety)
-                mixed_p = gate_weights[:, 0:1] * lin_p + gate_weights[:, 1:2] * for_p
-                logits = (mixed_p + 1e-8).log()
-
-            logits = logits.to(x.dtype)
+            # Single forest forward pass, reused for both the mixed logits
+            # and the returned forest_logp -- the original code called the
+            # forest twice with independent dropout masks, so the logits
+            # actually used for prediction and the ones reported/exposed
+            # for downstream use were silently inconsistent with each other.
             forest_logp = self.expert_forest(feat_forest)
+
+            gate_weights = F.softmax(self.gate(fd), dim=-1)
+            lin_p = F.softmax(lin_logits, dim=-1)
+            for_p = forest_logp.exp()
+
+            # Modulated Mixture of Experts Probability Fusion (+1e-8 ensures log safety)
+            mixed_p = gate_weights[:, 0:1] * lin_p + gate_weights[:, 1:2] * for_p
+            logits = (mixed_p + 1e-8).log()
         else:
             logits = lin_logits
             forest_logp = None
@@ -1051,8 +1118,8 @@ class MangoFormerDF(nn.Module):
         )
 
         # Spatial unpooled data mapped strictly into Expert Router
-        self.router = SpatialLSTMExpertRouter(in_dim=cfg.head_dim, hidden_dim=cfg.head_dim,
-                                              num_classes=num_classes, cfg=cfg)
+        self.router = SpatialGatedExpertRouter(in_dim=cfg.head_dim, hidden_dim=cfg.head_dim,
+                                               num_classes=num_classes, cfg=cfg)
 
         self.aux = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(),
                                  nn.Linear(cs[2], num_classes))
@@ -1076,13 +1143,13 @@ class MangoFormerDF(nn.Module):
 
     def set_store_attn(self, flag: bool) -> None:
         for m in self.modules():
-            if isinstance(m, GlobalEntropyGuidedAttention):
+            if isinstance(m, AnomalyDeviationAttention):
                 m.store_attn = flag
                 if not flag:
                     m.attn_map = None
 
     def attention_maps(self) -> List[torch.Tensor]:
-        return [m.attn_map for m in self.modules() if isinstance(m, GlobalEntropyGuidedAttention) and m.attn_map is not None]
+        return [m.attn_map for m in self.modules() if isinstance(m, AnomalyDeviationAttention) and m.attn_map is not None]
 
     @property
     def gradcam_layer(self) -> nn.Module:
@@ -1765,7 +1832,15 @@ class Inferencer:
         return (cam - cam.min()) / (cam.ptp() + 1e-8)
 
     @torch.no_grad()
-    def attention_rollout(self, x: torch.Tensor) -> Optional[np.ndarray]:
+    def anomaly_deviation_map(self, x: torch.Tensor) -> Optional[np.ndarray]:
+        """
+        Visualizes AnomalyDeviationAttention's per-token gate -- how far each
+        spatial location deviates from the image's own robust "healthy
+        tissue" baseline (see AnomalyDeviationAttention's docstring). Each
+        stage contributes a (B, N) gate map (not a pairwise attention
+        matrix, since this mechanism never computes one); maps are upsampled
+        to the input resolution and averaged across stages/resolutions.
+        """
         if not hasattr(self.model, "set_store_attn"):
             return None
         self.model.set_store_attn(True)
@@ -1775,24 +1850,18 @@ class Inferencer:
         self.model.set_store_attn(False)
         if not maps:
             return None
-        by_n: Dict[int, List[torch.Tensor]] = {}
-        for a in maps:
-            by_n.setdefault(a.shape[-1], []).append(a)
-        n_tokens = min(by_n)
-        group = by_n[n_tokens]
-        roll = None
-        for a in group:
-            A = a[0].float()
-            A = A + torch.eye(A.size(0), device=A.device)
-            A = A / A.sum(-1, keepdim=True)
-            roll = A if roll is None else A @ roll
-        imp = roll.mean(0)
-        side = int(round(math.sqrt(imp.numel())))
-        if side * side != imp.numel():
+        layers = []
+        for g in maps:
+            n = g.shape[-1]
+            side = int(round(math.sqrt(n)))
+            if side * side != n:
+                continue
+            grid = g[0].reshape(1, 1, side, side).float()
+            grid = F.interpolate(grid, size=x.shape[-2:], mode="bilinear", align_corners=False)
+            layers.append(grid[0, 0])
+        if not layers:
             return None
-        m = imp.reshape(1, 1, side, side)
-        m = F.interpolate(m, size=x.shape[-2:], mode="bilinear", align_corners=False)
-        m = m[0, 0].cpu().numpy()
+        m = torch.stack(layers, dim=0).mean(0).cpu().numpy()
         return (m - m.min()) / (m.ptp() + 1e-8)
 
     def visual_explanations(self, res: Dict[str, Any], name: str) -> None:
@@ -1804,7 +1873,7 @@ class Inferencer:
             x = self._load_tensor(path)
             img = self._denorm(x[0])
             cam = self.grad_cam(x) if self.cfg.run_gradcam else None
-            roll = self.attention_rollout(x) if self.cfg.run_attention_rollout else None
+            roll = self.anomaly_deviation_map(x) if self.cfg.run_attention_rollout else None
             with torch.no_grad():
                 out = self.model(x.to(self.device))
                 logits = (out["logits"] if isinstance(out, dict) else out).float()
@@ -1826,14 +1895,14 @@ class Inferencer:
             axes[r, 2].imshow(img)
             if roll is not None:
                 axes[r, 2].imshow(roll, cmap="inferno", alpha=0.45)
-            axes[r, 2].set_title("Attention rollout", fontsize=8)
+            axes[r, 2].set_title("Anomaly deviation map", fontsize=8)
             for c in range(ncol):
                 axes[r, c].axis("off")
-        fig.suptitle(f"{name}: where the model looks (Grad-CAM vs attention rollout)")
+        fig.suptitle(f"{name}: where the model looks (Grad-CAM vs anomaly deviation map)")
         fig.tight_layout()
         fig.savefig(self.cfg.xai_dir / f"{name}_gradcam_rollout.png", dpi=140)
         plt.close(fig)
-        self.log(f"[xai] saved Grad-CAM / attention-rollout panel for {len(rows)} samples")
+        self.log(f"[xai] saved Grad-CAM / anomaly-deviation panel for {len(rows)} samples")
 
     def shap_explanations(self, res: Dict[str, Any], name: str) -> None:
         if not self.cfg.run_shap:
@@ -2057,20 +2126,26 @@ def log_environment(cfg: Config, log: Logger, device: torch.device) -> None:
     log(f"input size      : {cfg.img_size}px")
     log("")
     log("Architectural Innovations:")
-    log("   - PRIMARY: Entropy-Gated Self-Attention -- genuine multi-head scaled")
-    log("     dot-product attention over the full spatial token grid, where each")
-    log("     token's own attention-entropy gates how much it trusts attended global")
-    log("     context vs. its own local identity (confident tokens lean on context,")
-    log("     ambiguous ones fall back to local evidence). Fused with a parallel Local")
-    log("     Morphological Attention branch (residual gated depthwise conv) via")
+    log("   - PRIMARY: Robust-Prototype Deviation Gating -- replaces self-attention")
+    log("     entirely with a mechanism purpose-built for lesion classification.")
+    log("     Instead of pairwise token similarity, each stage estimates a robust")
+    log("     'healthy tissue' baseline per image via Weiszfeld geometric-median")
+    log("     iteration (resistant to a minority of lesion tokens skewing it, unlike")
+    log("     a mean or softmax pool), then gates every token by its deviation from")
+    log("     that baseline. O(N), no NxN attention matrix, no softmax over tokens.")
+    log("     Fused with a parallel Local Morphological Attention branch via")
     log("     tanh-bounded cross-branch FiLM modulation.")
-    log("   - Spatial LSTM Expert Router: Structural spatial topography rasterized intact")
-    log("     into a BiLSTM (kept in fp32 to avoid AMP fp16 overflow), attention-pooled, and")
-    log("     FiLM-modulated (tanh-bounded) into dual classification experts (linear + soft forest).")
-    log("   - Numerical stability: every FiLM modulation is tanh-bounded so no stacked stage")
-    log("     can blow up activations and silently poison BatchNorm running statistics --")
-    log("     the root cause of the previous permanent NaN validation loss. Safe epsilons")
-    log("     eliminate log/pow domain errors throughout the losses and soft-forest router.")
+    log("   - Spatial-Gated Expert Router: a fully-parallel depthwise-conv mixer (no")
+    log("     sequential scan, unlike the BiLSTM it replaces) preserves true 2D spatial")
+    log("     adjacency, attention-pools the grid, and FiLM-modulates (tanh-bounded)")
+    log("     into dual classification experts (linear + soft forest).")
+    log("   - Full AMP compliance: no component manually opts out of autocast. FiLM is")
+    log("     tanh-bounded so no stacked stage can blow up activations and silently")
+    log("     poison BatchNorm running statistics -- the root cause of an earlier")
+    log("     permanent NaN validation loss. Every remaining numerically sensitive op")
+    log("     (log_softmax, log, exp, pow, normalize, norm) is one PyTorch's autocast")
+    log("     policy already computes in float32 automatically, so matmuls/convs run")
+    log("     at full fp16 speed while log/exp/pow domain errors stay eliminated.")
     log("")
 
 
@@ -2090,7 +2165,7 @@ def summarise(cfg: Config, log: Logger, results: Dict[str, Any]) -> None:
 
     log("")
     log(f"All artefacts (curves, confusion matrices, ROC/PR, reliability diagrams, "
-        f"Grad-CAM / attention-rollout / occlusion / LIME panels, t-SNE, CSV "
+        f"Grad-CAM / anomaly-deviation / occlusion / LIME panels, t-SNE, CSV "
         f"predictions, JSON metrics) are under: {cfg.out_dir}")
     with open(Path(cfg.report_dir) / "final_summary.json", "w") as fh:
         json.dump(results, fh, indent=2, default=str)
